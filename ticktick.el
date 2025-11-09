@@ -171,6 +171,21 @@ After changing this value, call `ticktick-toggle-sync-timer' to apply changes."
 (defvar ticktick--sync-timer nil
   "Timer object for periodic syncing.")
 
+(defvar ticktick--sync-in-progress nil
+  "Flag indicating whether a sync operation is currently in progress.")
+
+(defmacro ticktick--with-sync-buffer (&rest body)
+  "Execute BODY in the ticktick sync buffer with proper org-mode settings."
+  `(with-current-buffer (find-file-noselect ticktick-sync-file)
+     (setq-local tab-width 8)
+     (org-mode)
+     (condition-case err
+         (progn ,@body)
+       (error
+        (message "TickTick error: %s" (error-message-string err))
+        (setq ticktick--sync-in-progress nil)
+        nil))))
+
 ;; --- Token persistence helpers -----------------------------------------------
 
 (defun ticktick--ensure-dir ()
@@ -204,8 +219,8 @@ After changing this value, call `ticktick-toggle-sync-timer' to apply changes."
           (base64-encode-string
            (concat ticktick-client-id ":" ticktick-client-secret) t)))
 
-(defun ticktick--make-token-request (form-params)
-  "Make a token request with FORM-PARAMS and return the response data."
+(defun ticktick--make-token-request (form-params callback)
+  "Make a token request with FORM-PARAMS and call CALLBACK with response data."
   (let* ((form-data
           (mapconcat
            (lambda (kv)
@@ -214,8 +229,7 @@ After changing this value, call `ticktick-toggle-sync-timer' to apply changes."
                      (url-hexify-string (format "%s" (cdr kv)))))
            form-params
            "&"))
-         (authorization (ticktick--authorization-header))
-         (response-data nil))
+         (authorization (ticktick--authorization-header)))
     (request "https://ticktick.com/oauth/token"
       :type "POST"
       :headers `(("Authorization" . ,authorization)
@@ -225,30 +239,27 @@ After changing this value, call `ticktick-toggle-sync-timer' to apply changes."
                 (let ((json-object-type 'plist)
                       (json-array-type 'list))
                   (json-read)))
-      :sync t
       :success (cl-function
                 (lambda (&key data &allow-other-keys)
-                  (setq response-data data)))
+                  (when (plist-get data :access_token)
+                    (setq data (plist-put data :created_at (float-time))))
+                  (funcall callback data)))
       :error (cl-function
               (lambda (&key response error-thrown &allow-other-keys)
                 (message "Token request failed: %s (HTTP %s)"
                          (or error-thrown "unknown error")
                          (and response (request-response-status-code response)))
-                (setq response-data nil))))
-    (when (and response-data (plist-get response-data :access_token))
-      ;; capture the updated plist
-      (setq response-data
-            (plist-put response-data :created_at (float-time))))
-    response-data))
+                (funcall callback nil))))))
 
 
-(defun ticktick--exchange-code-for-token (code)
-  "Exchange the authorization CODE for an access token."
+(defun ticktick--exchange-code-for-token (code callback)
+  "Exchange the authorization CODE for an access token and call CALLBACK."
   (ticktick--make-token-request
    `(("grant_type" . "authorization_code")
      ("code" . ,code)
      ("redirect_uri" . ,ticktick-redirect-uri)
-     ("scope" . ,ticktick-auth-scopes))))
+     ("scope" . ,ticktick-auth-scopes))
+   callback))
 
 (defun ticktick--start-callback-server ()
   "Start the local OAuth callback server if not already running."
@@ -267,15 +278,16 @@ After changing this value, call `ticktick-toggle-sync-timer' to apply changes."
      ((and ticktick-oauth-state (not (string= state ticktick-oauth-state)))
       (insert "Authentication failed: invalid state."))
      (t
-      (let ((tok (ticktick--exchange-code-for-token code)))
-        (if tok
-            (progn
-              (setq ticktick-token tok)
-              (ticktick--save-token)
-              (insert "Authentication successful! You can close this window.")
-              (message "TickTick: authenticated successfully."))
-          (insert "Authentication failed while exchanging code.")
-          (message "TickTick: token exchange failed.")))))))
+      (ticktick--exchange-code-for-token
+       code
+       (lambda (tok)
+         (if tok
+             (progn
+               (setq ticktick-token tok)
+               (ticktick--save-token)
+               (message "TickTick: authenticated successfully."))
+           (message "TickTick: token exchange failed."))))
+      (insert "Processing authentication...")))))
 
 (defun ticktick-debug-oauth ()
   "Debug OAuth configuration and connection."
@@ -316,33 +328,37 @@ Starts local server, requests consent through browser, then captures redirect."
 (defun ticktick-authorize-manual (code)
   "Manually exchange CODE for an access token (fallback)."
   (interactive "sPaste ?code= value from redirect URL: ")
-  (let ((tok (ticktick--exchange-code-for-token code)))
-    (if tok
-        (progn
-          (setq ticktick-token tok)
-          (ticktick--save-token)
-          (message "Authorization successful!"))
-      (user-error "Failed to obtain access token"))))
+  (ticktick--exchange-code-for-token
+   code
+   (lambda (tok)
+     (if tok
+         (progn
+           (setq ticktick-token tok)
+           (ticktick--save-token)
+           (message "Authorization successful!"))
+       (user-error "Failed to obtain access token")))))
 
 ;;; Token maintenance ----------------------------------------------------------
 
 ;;;###autoload
-(defun ticktick-refresh-token ()
-  "Refresh the OAuth2 token."
+(defun ticktick-refresh-token (&optional callback)
+  "Refresh the OAuth2 token. Optionally call CALLBACK when done."
   (interactive)
   (when ticktick-token
-    (let* ((refresh-token (plist-get ticktick-token :refresh_token))
-           (response-data (ticktick--make-token-request
-                          `(("grant_type" . "refresh_token")
-                            ("refresh_token" . ,refresh-token)
-                            ("redirect_uri" . ,ticktick-redirect-uri)
-                            ("scope" . ,ticktick-auth-scopes)))))
-      (if response-data
-          (progn
-            (setq ticktick-token response-data)
-            (ticktick--save-token)
-            (message "Token refreshed!"))
-        (message "Failed to refresh token.")))))
+    (let ((refresh-token (plist-get ticktick-token :refresh_token)))
+      (ticktick--make-token-request
+       `(("grant_type" . "refresh_token")
+         ("refresh_token" . ,refresh-token)
+         ("redirect_uri" . ,ticktick-redirect-uri)
+         ("scope" . ,ticktick-auth-scopes))
+       (lambda (response-data)
+         (if response-data
+             (progn
+               (setq ticktick-token response-data)
+               (ticktick--save-token)
+               (message "Token refreshed!"))
+           (message "Failed to refresh token."))
+         (when callback (funcall callback response-data)))))))
 
 (defun ticktick-token-expired-p (token)
   "Check if TOKEN has expired."
@@ -373,54 +389,59 @@ Starts local server, requests consent through browser, then captures redirect."
       (condition-case _ (json-read)
         (json-error nil)))))
 
-(defun ticktick-request (method endpoint &optional data)
+(defun ticktick-request (method endpoint callback &optional data)
   "Send a request to the TickTick API.
 METHOD is the HTTP method to use (GET, POST, etc.).
 ENDPOINT is the API endpoint to request.
+CALLBACK is called with the response data.
 DATA is the optional request body data."
   (ticktick-ensure-token)
   (let* ((url (concat "https://api.ticktick.com" endpoint))
          (access-token (plist-get ticktick-token :access_token))
          (headers `(("Authorization" . ,(concat "Bearer " access-token))
                     ("Content-Type" . "application/json")))
-         (json-data (and data (json-encode data)))
-         (response-data nil))
+         (json-data (and data (json-encode data))))
     (request url
       :type method
       :headers headers
       :data json-data
       :parser #'ticktick--parse-json-maybe
-      :sync t
       :success (cl-function
                 (lambda (&key data response &allow-other-keys)
                   (let ((status (request-response-status-code response)))
                     (cond
                      ((and (>= status 200) (< status 300))
-                      (setq response-data data))
+                      (funcall callback data))
                      ((= status 401)
-                      (ticktick-refresh-token)
-                      (setq response-data (ticktick-request method endpoint data)))
+                      (ticktick-refresh-token
+                       (lambda (_)
+                         (ticktick-request method endpoint callback data))))
                      (t (error "HTTP Error %s" status))))))
       :error (cl-function
               (lambda (&key response error-thrown &allow-other-keys)
                 (let ((status (and response (request-response-status-code response))))
                   (cond
                    ((= status 401)
-                    (ticktick-refresh-token)
-                    (setq response-data (ticktick-request method endpoint data)))
+                    (ticktick-refresh-token
+                     (lambda (_)
+                       (ticktick-request method endpoint callback data))))
                    (t
                     (message "Request failed: %s"
                              (or (and response (request-response-data response))
                                  error-thrown))
-                    (setq response-data nil)))))))
-    response-data))
+                    (funcall callback nil)))))))))
 
 ;;; Org conversion helpers -----------------------------------------------------
+
+(defun ticktick--sanitize-title (title)
+  "Sanitize TITLE to avoid org-mode parsing issues."
+  (when title
+    (replace-regexp-in-string "\\*+" "*" title)))
 
 (defun ticktick--task-to-heading (task)
   "Convert TASK plist to an org heading string."
   (let ((id (plist-get task :id))
-        (title (plist-get task :title))
+        (title (ticktick--sanitize-title (plist-get task :title)))
         (status (plist-get task :status))
         (priority (plist-get task :priority))
         (due (plist-get task :dueDate))
@@ -434,7 +455,7 @@ DATA is the optional request body data."
             (format "** %s%s %s%s"
                     (if (= status 2) "DONE" "TODO")
                     (pcase priority (5 " [#A]") (3 " [#B]") (1 " [#C]") (_ ""))
-                    title
+                    (or title "Untitled")
                     (if (and tags (> (length tags) 0))
                         (concat " :" (mapconcat #'identity tags ":") ":")
                       ""))
@@ -452,7 +473,10 @@ DATA is the optional request body data."
 (defun ticktick--heading-to-task ()
   "Convert org heading at point to a TickTick task plist."
   (let* ((el (org-element-at-point))
-         (title (org-element-property :title el))
+         (title-raw (org-element-property :title el))
+         (title (if (stringp title-raw)
+                    title-raw
+                  (substring-no-properties (org-element-interpret-data title-raw))))
          (todo (org-element-property :todo-type el))
          (priority (org-element-property :priority el))
          (deadline (org-element-property :deadline el))
@@ -544,40 +568,57 @@ Return the buffer position at the start of the heading."
         (insert (ticktick--task-to-heading task-with-project) "\n")
         (ticktick--update-sync-meta)))))
 
-(defun ticktick--sync-project (project)
-  "Sync a single PROJECT with all its tasks."
+(defun ticktick--sync-project (project callback)
+  "Sync a single PROJECT with all its tasks, then call CALLBACK."
   (let* ((project-id (plist-get project :id))
          (project-title (plist-get project :name))
-         (project-heading-re (format "^\\* %s$" (regexp-quote project-title)))
-         (project-pos (save-excursion
-                        (goto-char (point-min))
-                        (when (re-search-forward project-heading-re nil t)
-                          (match-beginning 0)))))
-    (unless project-pos
-      (setq project-pos (ticktick--create-project-heading project-title project-id)))
-    (goto-char project-pos)
-    (outline-show-subtree)
-    (let* ((project-data (ticktick-request "GET" (format "/open/v1/project/%s/data" project-id)))
-           (tasks (plist-get project-data :tasks)))
-      (dolist (task tasks)
-        (ticktick--sync-task task project-pos project-title)))))
+         (sync-buffer (current-buffer)))
+    (ticktick-request "GET" (format "/open/v1/project/%s/data" project-id)
+                      (lambda (project-data)
+                        (with-current-buffer sync-buffer
+                          (let* ((project-heading-re (format "^\\* %s$" (regexp-quote project-title)))
+                                 (project-pos (save-excursion
+                                                (goto-char (point-min))
+                                                (when (re-search-forward project-heading-re nil t)
+                                                  (match-beginning 0)))))
+                            (unless project-pos
+                              (setq project-pos (ticktick--create-project-heading project-title project-id)))
+                            (goto-char project-pos)
+                            (outline-show-subtree)
+                            (when project-data
+                              (let ((tasks (plist-get project-data :tasks)))
+                                (dolist (task tasks)
+                                  (ticktick--sync-task task project-pos project-title)))))
+                          (funcall callback))))))
 
-(defun ticktick--update-task (task project-id id)
-  "Update existing task with TASK data, PROJECT-ID, and ID."
+(defun ticktick--update-task (task project-id id callback sync-buffer task-pos)
+  "Update existing task with TASK data, PROJECT-ID, and ID, then call CALLBACK.
+SYNC-BUFFER and TASK-POS specify where to update metadata."
   (ticktick-request "POST" (format "/open/v1/task/%s" id)
-                    (append task `(("projectId" . ,project-id))))
-  (ticktick--update-sync-meta)
-  (message "Updated: %s" (alist-get "title" task)))
+                    (lambda (_resp)
+                      (with-current-buffer sync-buffer
+                        (save-excursion
+                          (goto-char task-pos)
+                          (ticktick--update-sync-meta)))
+                      (message "Updated: %s" (alist-get "title" task))
+                      (funcall callback))
+                    (append task `(("projectId" . ,project-id)))))
 
-(defun ticktick--create-task (task project-id)
-  "Create new task with TASK data and PROJECT-ID."
-  (let ((resp (ticktick-request "POST" "/open/v1/task"
-                                (append task `(("projectId" . ,project-id))))))
-    (when resp
-      (org-set-property "TICKTICK_ID" (plist-get resp :id))
-      (org-set-property "TICKTICK_ETAG" (plist-get resp :etag))
-      (ticktick--update-sync-meta)
-      (message "Created: %s" (plist-get resp :title)))))
+(defun ticktick--create-task (task project-id callback sync-buffer task-pos)
+  "Create new task with TASK data and PROJECT-ID, then call CALLBACK.
+SYNC-BUFFER and TASK-POS specify where to update metadata."
+  (ticktick-request "POST" "/open/v1/task"
+                    (lambda (resp)
+                      (when resp
+                        (with-current-buffer sync-buffer
+                          (save-excursion
+                            (goto-char task-pos)
+                            (org-set-property "TICKTICK_ID" (plist-get resp :id))
+                            (org-set-property "TICKTICK_ETAG" (plist-get resp :etag))
+                            (ticktick--update-sync-meta)))
+                        (message "Created: %s" (plist-get resp :title)))
+                      (funcall callback))
+                    (append task `(("projectId" . ,project-id)))))
 
 (defun ticktick--find-task-under-project (project-heading id)
   "Return position of task heading with ID under PROJECT-HEADING."
@@ -594,44 +635,147 @@ Return the buffer position at the start of the heading."
 (defun ticktick-fetch-to-org ()
   "Fetch all tasks from TickTick and update org file without duplicating."
   (interactive)
-  (let* ((inbox-project `(:id "inbox" :name "Inbox"))
-         (projects (ticktick-request "GET" "/open/v1/project"))
-         (all-projects (cons inbox-project projects)))
-    (with-current-buffer (find-file-noselect ticktick-sync-file)
-      (org-with-wide-buffer
-       (dolist (project all-projects)
-         (ticktick--sync-project project))
-       (save-buffer)))))
+  (when ticktick--sync-in-progress
+    (user-error "Sync already in progress"))
+  (setq ticktick--sync-in-progress t)
+  (message "TickTick: fetching tasks...")
+  (ticktick-request "GET" "/open/v1/project"
+                    (lambda (projects)
+                      (let* ((inbox-project `(:id "inbox" :name "Inbox"))
+                             (all-projects (cons inbox-project projects))
+                             (total (length all-projects))
+                             (completed 0))
+                        (ticktick--with-sync-buffer
+                         (org-with-wide-buffer
+                          (cl-labels ((sync-next ()
+                                        (if (< completed total)
+                                            (let ((project (nth completed all-projects)))
+                                              (cl-incf completed)
+                                              (message "TickTick: syncing %d/%d projects..." completed total)
+                                              (ticktick--sync-project project #'sync-next))
+                                          (save-buffer)
+                                          (setq ticktick--sync-in-progress nil)
+                                          (message "TickTick: fetch completed!"))))
+                            (sync-next))))))))
 
 (defun ticktick-push-from-org ()
   "Push all updated org tasks back to TickTick."
   (interactive)
-  (with-current-buffer (find-file-noselect ticktick-sync-file)
-    (org-with-wide-buffer
-     (goto-char (point-min))
-     (while (outline-next-heading)
-       (when (and (= (org-current-level) 2)
-                  (not (org-entry-get nil "TICKTICK_PROJECT_ID")))
-         (when (ticktick--should-sync-p)
-           (let* ((task (ticktick--heading-to-task))
-                  (project-id (org-entry-get nil "TICKTICK_PROJECT_ID" t))
-                  (id (org-entry-get nil "TICKTICK_ID")))
-             (if (and id (not (string-empty-p id)))
-                 (ticktick--update-task task project-id id)
-               (ticktick--create-task task project-id))))))
-     (save-buffer))))
+  (when ticktick--sync-in-progress
+    (user-error "Sync already in progress"))
+  (setq ticktick--sync-in-progress t)
+  (message "TickTick: pushing tasks...")
+  (ticktick--with-sync-buffer
+   (let ((tasks-to-sync '()))
+     (org-with-wide-buffer
+      (goto-char (point-min))
+      (while (outline-next-heading)
+        (when (and (= (org-current-level) 2)
+                   (not (org-entry-get nil "TICKTICK_PROJECT_ID")))
+          (when (ticktick--should-sync-p)
+            (push (list :pos (point)
+                       :task (ticktick--heading-to-task)
+                       :project-id (org-entry-get nil "TICKTICK_PROJECT_ID" t)
+                       :id (org-entry-get nil "TICKTICK_ID"))
+                  tasks-to-sync)))))
+     (setq tasks-to-sync (nreverse tasks-to-sync))
+     (if (null tasks-to-sync)
+         (progn
+           (setq ticktick--sync-in-progress nil)
+           (message "TickTick: no tasks to push"))
+       (let ((total (length tasks-to-sync))
+             (completed 0)
+             (sync-buffer (current-buffer)))
+         (cl-labels ((push-next ()
+                       (if (< completed total)
+                           (let* ((item (nth completed tasks-to-sync))
+                                  (task (plist-get item :task))
+                                  (project-id (plist-get item :project-id))
+                                  (id (plist-get item :id))
+                                  (pos (plist-get item :pos)))
+                             (cl-incf completed)
+                             (message "TickTick: pushing %d/%d tasks..." completed total)
+                             (if (and id (not (string-empty-p id)))
+                                 (ticktick--update-task task project-id id #'push-next sync-buffer pos)
+                               (ticktick--create-task task project-id #'push-next sync-buffer pos)))
+                         (with-current-buffer sync-buffer
+                           (save-buffer))
+                         (setq ticktick--sync-in-progress nil)
+                         (message "TickTick: push completed!"))))
+           (push-next))))))
 
 
 (defun ticktick-sync ()
   "Two-way sync: push local changes first, then fetch remote updates."
   (interactive)
-  (ticktick-push-from-org)
-  (sit-for 1)
-  (ticktick-fetch-to-org))
+  (when ticktick--sync-in-progress
+    (user-error "Sync already in progress"))
+  (message "TickTick: starting two-way sync...")
+  (setq ticktick--sync-in-progress t)
+  (ticktick--with-sync-buffer
+   (let ((tasks-to-sync '()))
+     (org-with-wide-buffer
+      (goto-char (point-min))
+      (while (outline-next-heading)
+        (when (and (= (org-current-level) 2)
+                   (not (org-entry-get nil "TICKTICK_PROJECT_ID")))
+          (when (ticktick--should-sync-p)
+            (push (list :pos (point)
+                        :task (ticktick--heading-to-task)
+                        :project-id (org-entry-get nil "TICKTICK_PROJECT_ID" t)
+                        :id (org-entry-get nil "TICKTICK_ID"))
+                  tasks-to-sync)))))
+     (setq tasks-to-sync (nreverse tasks-to-sync))
+     (let ((total (length tasks-to-sync))
+           (completed 0)
+           (sync-buffer (current-buffer)))
+       (cl-labels ((push-next ()
+                     (if (< completed total)
+                         (let* ((item (nth completed tasks-to-sync))
+                                (task (plist-get item :task))
+                                (project-id (plist-get item :project-id))
+                                (id (plist-get item :id))
+                                (pos (plist-get item :pos)))
+                           (cl-incf completed)
+                           (message "TickTick: pushing %d/%d tasks..." completed total)
+                           (if (and id (not (string-empty-p id)))
+                               (ticktick--update-task task project-id id #'push-next sync-buffer pos)
+                             (ticktick--create-task task project-id #'push-next sync-buffer pos)))
+                       (with-current-buffer sync-buffer
+                         (save-buffer))
+                       (message "TickTick: push done, fetching...")
+                       (run-with-timer 0.5 nil #'ticktick--do-fetch))))
+         (if (> total 0)
+             (push-next)
+           (with-current-buffer sync-buffer
+             (save-buffer))
+           (run-with-timer 0.1 nil #'ticktick--do-fetch)))))))
+
+(defun ticktick--do-fetch ()
+  "Internal function to perform fetch after push in two-way sync."
+  (ticktick-request "GET" "/open/v1/project"
+                    (lambda (projects)
+                      (let* ((inbox-project `(:id "inbox" :name "Inbox"))
+                             (all-projects (cons inbox-project projects))
+                             (total (length all-projects))
+                             (completed 0))
+                        (ticktick--with-sync-buffer
+                         (org-with-wide-buffer
+                          (cl-labels ((sync-next ()
+                                        (if (< completed total)
+                                            (let ((project (nth completed all-projects)))
+                                              (cl-incf completed)
+                                              (message "TickTick: fetching %d/%d projects..." completed total)
+                                              (ticktick--sync-project project #'sync-next))
+                                          (save-buffer)
+                                          (setq ticktick--sync-in-progress nil)
+                                          (message "TickTick: two-way sync completed!"))))
+                            (sync-next)))))))))
 
 (defun ticktick--autosync ()
-  "Autosync if enabled."
-  (when ticktick-autosync
+  "Autosync if enabled and not already in progress."
+  (when (and ticktick-autosync
+             (not ticktick--sync-in-progress))
     (when (file-exists-p ticktick-sync-file)
       (ignore-errors (ticktick-sync)))))
 
@@ -649,8 +793,9 @@ Return the buffer position at the start of the heading."
                        #'ticktick--timer-sync))))
 
 (defun ticktick--timer-sync ()
-  "Sync function called by timer."
-  (when (file-exists-p ticktick-sync-file)
+  "Sync function called by timer, only if not already in progress."
+  (when (and (file-exists-p ticktick-sync-file)
+             (not ticktick--sync-in-progress))
     (ignore-errors (ticktick-sync))))
 
 ;;;###autoload
