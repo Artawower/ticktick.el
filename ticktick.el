@@ -426,7 +426,8 @@ DATA is the optional request body data."
         (due (plist-get task :dueDate))
         (etag (plist-get task :etag))
         (content (plist-get task :content))
-        (tags (plist-get task :tags)))
+        (tags (plist-get task :tags))
+        (project-name (plist-get task :projectName)))
     (string-join
      (delq nil
            (list
@@ -442,6 +443,8 @@ DATA is the optional request body data."
             ":PROPERTIES:"
             (format ":TICKTICK_ID: %s" id)
             (format ":TICKTICK_ETAG: %s" (or etag ""))
+            (when project-name
+              (format ":CATEGORY: %s" project-name))
             ":END:"
             (when content (string-trim content))))
      "\n")))
@@ -520,10 +523,11 @@ Return the buffer position at the start of the heading."
     start))
 
 
-(defun ticktick--sync-task (task project-pos)
-  "Sync a single TASK under PROJECT-POS, updating or creating as needed."
+(defun ticktick--sync-task (task project-pos project-name)
+  "Sync a single TASK under PROJECT-POS with PROJECT-NAME, updating or creating as needed."
   (let* ((id (plist-get task :id))
          (etag (plist-get task :etag))
+         (task-with-project (plist-put (copy-sequence task) :projectName project-name))
          (existing-pos (ticktick--find-task-under-project project-pos id)))
     (if existing-pos
         (save-excursion
@@ -532,12 +536,12 @@ Return the buffer position at the start of the heading."
             (unless (string= existing-etag etag)
               (delete-region (org-entry-beginning-position)
                              (org-entry-end-position))
-              (insert (ticktick--task-to-heading task))
+              (insert (ticktick--task-to-heading task-with-project))
               (ticktick--update-sync-meta))))
       (save-excursion
         (goto-char project-pos)
         (outline-next-heading)
-        (insert (ticktick--task-to-heading task) "\n")
+        (insert (ticktick--task-to-heading task-with-project) "\n")
         (ticktick--update-sync-meta)))))
 
 (defun ticktick--sync-project (project)
@@ -556,7 +560,7 @@ Return the buffer position at the start of the heading."
     (let* ((project-data (ticktick-request "GET" (format "/open/v1/project/%s/data" project-id)))
            (tasks (plist-get project-data :tasks)))
       (dolist (task tasks)
-        (ticktick--sync-task task project-pos)))))
+        (ticktick--sync-task task project-pos project-title)))))
 
 (defun ticktick--update-task (task project-id id)
   "Update existing task with TASK data, PROJECT-ID, and ID."
